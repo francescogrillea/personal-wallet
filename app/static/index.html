@@ -111,9 +111,10 @@
       status.textContent = 'Caricamento in corso…';
       try {
         const response = await fetch(endpoint, { method: 'POST', body });
-        const result = await response.json();
-        if (!response.ok || result.status !== 'success') {
-          const detail = result.error_message || result.detail;
+        const contentType = response.headers.get('content-type') || '';
+        const result = contentType.includes('application/json') ? await response.json() : null;
+        if (!response.ok || result?.status !== 'success') {
+          const detail = result?.error_message || result?.detail;
           throw new Error(typeof detail === 'string' ? detail : `Caricamento non riuscito (HTTP ${response.status}).`);
         }
         status.textContent = `Caricamento completato. Righe salvate: ${result.items_saved}.`;

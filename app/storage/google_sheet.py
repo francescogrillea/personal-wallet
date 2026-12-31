@@ -1,17 +1,36 @@
+import logging
 import os
 from itertools import chain
+from socket import gaierror
+from time import sleep
 
 import pandas as pd
+from google.auth.exceptions import TransportError
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
+from httplib2 import ServerNotFoundError
+
 from model.transaction import TransactionDTO
 from model.portfolio import PortfolioMovementDTO, PortfolioSnapshotDTO
 from storage.base_storage import BaseStorage, BaseStorageResponse
 
+logger = logging.getLogger(__name__)
 SCOPES = ['https://www.googleapis.com/auth/spreadsheets']
+READ_ATTEMPTS = 3
+CONNECTION_ERRORS = (ConnectionError, TimeoutError, gaierror, ServerNotFoundError, TransportError)
 
 class GoogleSheetStorageResponse(BaseStorageResponse):
     ...
+
+
+def _save_error(operation: str, error: Exception) -> GoogleSheetStorageResponse:
+    logger.exception("Google Sheets save failed for %s", operation)
+    if isinstance(error, CONNECTION_ERRORS):
+        message = "Il server non riesce a contattare Google Sheets. Riprova tra poco."
+    else:
+        message = str(error)
+    return GoogleSheetStorageResponse(status="error", items_saved=0, error_message=message)
+
 
 class GoogleSheetStorage(BaseStorage):
 
@@ -47,10 +66,22 @@ class GoogleSheetStorage(BaseStorage):
         sheet, cell = table.rsplit('!', 1)
         col, row = ''.join(c for c in cell if c.isalpha()), ''.join(c for c in cell if c.isdigit())
         digest_col = chr(ord(col) + 1)  # digest is the 2nd field
-        result = self.service.spreadsheets().values().get(
+        request = self.service.spreadsheets().values().get(
             spreadsheetId=self.spreadsheet_id,
             range=f"{sheet}!{digest_col}{row}:{digest_col}"
-        ).execute()
+        )
+        for attempt in range(1, READ_ATTEMPTS + 1):
+            try:
+                result = request.execute()
+                break
+            except CONNECTION_ERRORS as error:
+                if attempt == READ_ATTEMPTS:
+                    raise
+                logger.warning(
+                    "Google Sheets ID lookup failed on attempt %d/%d (%s); retrying",
+                    attempt, READ_ATTEMPTS, type(error).__name__,
+                )
+                sleep(0.5 * 2 ** (attempt - 1))
         return set(chain.from_iterable(result.get('values', [])))
 
     
@@ -87,8 +118,8 @@ class GoogleSheetStorage(BaseStorage):
                 body=body
             ).execute()
             return GoogleSheetStorageResponse(status="success", items_saved=len(data))
-        except Exception as e:
-            return GoogleSheetStorageResponse(status="error", items_saved=0, error_message=str(e))
+        except Exception as error:
+            return _save_error("liquidity movements", error)
 
     def convert_portfolio_snapshot(self, data: list[PortfolioSnapshotDTO]) -> pd.DataFrame:
         df = pd.DataFrame([d.model_dump() for d in data])
@@ -111,8 +142,8 @@ class GoogleSheetStorage(BaseStorage):
                 }
             ).execute()
             return GoogleSheetStorageResponse(status="success", items_saved=len(df))            
-        except Exception as e:
-            return GoogleSheetStorageResponse(status="error", items_saved=0, error_message=str(e))
+        except Exception as error:
+            return _save_error("portfolio snapshot", error)
         
     def convert_portfolio_movements(self, data: list[PortfolioMovementDTO]) -> pd.DataFrame:
         
@@ -146,8 +177,8 @@ class GoogleSheetStorage(BaseStorage):
                 body=body
             ).execute()
             return GoogleSheetStorageResponse(status="success", items_saved=len(data))
-        except Exception as e:
-            return GoogleSheetStorageResponse(status="error", items_saved=0, error_message=str(e))
+        except Exception as error:
+            return _save_error("portfolio movements", error)
 
     def load(self) -> list[TransactionDTO]:
         raise NotImplementedError("Load method is not implemented for GoogleSheetStorage.")
